@@ -5,18 +5,19 @@ from nonebot.params import CommandArg
 from nonebot.adapters.onebot.v11 import Message, Event, Bot, MessageEvent, GroupMessageEvent
 from nonebot.exception import FinishedException
 import asyncio
+import re, os, hashlib, logging
+import json # Keep json for now, some functions might still use it directly, will refactor later if needed.
+import math
+
 import feature_manager
 import privilege_manager
 import path_manager
-import json # Keep json for now, some functions might still use it directly, will refactor later if needed.
-import math
-import web, webss
-import base64, mimetypes
-import plugins.test1, img_process
 import misc_manager
 import httpx
 from httpx import AsyncHTTPTransport
-import logging
+import web, webss
+import base64, mimetypes
+import plugins.test1, img_process
 from config_manager import ConfigManager
 import json
 
@@ -44,45 +45,66 @@ def reload_client(engine):
     else:
         client = AsyncOpenAI(api_key=config[engine]["key"], base_url=config[engine]["base_url"])
 
-async def search_searxng(query: str):
-    # SearXNG 搜索api地址
-    url = config["search_api_url"]
-    
-    params = {
-        "q": query,           # 搜索关键词
-        "format": "json",     # 指定返回格式为 JSON
-        "lang": "zh-CN",      # 强制指定中文结果
-        "categories": "general" # 搜索类别：综合
+# DeepSeek 网页搜索 API（Search 接口），文档：https://api-docs.deepseek.com/zh-cn/guides/search/
+DEEPSEEK_SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
+SEARCH_QUERY_MAX = 128  # query 字段限制 1～128 个 Unicode 字符
+
+
+async def search_deepseek(query: str):
+    # 网页搜索使用 DeepSeek 官方搜索接口，鉴权 key 与模型 key 同属 DeepSeek，取自 oa_data.json
+    api_key = config["deepseek"]["key"]
+    # 代理策略与 reload_client 保持一致：跟随 deepseek 引擎的 proxy 配置
+    if config["deepseek"].get("proxy"):
+        transport = AsyncHTTPTransport(proxy=misc_manager.misc_data["http_proxy"])
+        client_kwargs = {"mounts": {"http://": transport, "https://": transport}}
+    else:
+        client_kwargs = {}
+
+    # 校验并截断 query：不能为空，长度不超过 128 个字符
+    query = (query or "").strip()
+    if not query:
+        return "搜索出错: 搜索关键词为空"
+    if len(query) > SEARCH_QUERY_MAX:
+        query = query[:SEARCH_QUERY_MAX]
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "query": query,
+        "count": 5,            # 返回条数 1～50
+        "need_content": False, # 不需要正文，summary 已足够给模型阅读，节省开销
     }
 
-    async with httpx.AsyncClient() as client:
-        try:
-            response = await client.get(url, params=params, timeout=10.0)
-            response.raise_for_status() # 检查 HTTP 状态码
-            
+    try:
+        async with httpx.AsyncClient(timeout=10.0, **client_kwargs) as client:
+            response = await client.post(DEEPSEEK_SEARCH_URL, json=payload, headers=headers)
+            response.raise_for_status()
             data = response.json()
-            
-            # 提取搜索结果列表
-            results = data.get("results", [])
-            
-            # 格式化输出前 3-5 条结果给 AI
-            search_context = []
-            for item in results[:5]:
-                title = item.get("title")
-                content = item.get("content") # 摘要内容
-                link = item.get("url")
-                search_context.append(f"标题: {title}\n内容: {content}\n链接: {link}")
-            
-            return "\n\n".join(search_context)
-            
-        except Exception as e:
-            return f"搜索出错: {str(e)}"
+
+        results = data.get("results", [])
+        if not results:
+            return "未搜索到相关结果"
+
+        # 格式化输出前 5 条结果给 AI：优先用 summary（长摘要，适合模型阅读），回退到 snippet
+        search_context = []
+        for item in results[:5]:
+            title = item.get("title")
+            content = item.get("summary") or item.get("snippet") or item.get("content") or ""
+            link = item.get("url")
+            search_context.append(f"标题: {title}\n内容: {content}\n链接: {link}")
+
+        return "\n\n".join(search_context)
+
+    except Exception as e:
+        return f"搜索出错: {str(e)}"
 
 # 定义工具函数：联网搜索
 async def perform_web_search(query: str):
     # print(f"正在进行联网搜索：{query}")
     try:
-        search_results = await search_searxng(query=query)
+        search_results = await search_deepseek(query=query)
         return json.dumps(search_results)
     except Exception as e:
         return json.dumps({"error": str(e)})
@@ -264,16 +286,23 @@ async def compress_context(sid, session):
         session["summary"] = summary
     rebuild_system_msg(session)
 
-async def chat(dialogue, username=None, sid=1):
+async def chat(dialogue, username=None, sid=1, images=None):
     # 同一会话串行处理，避免多个上下文并发使用时轮次交错
     async with get_session_lock(sid):
         session = get_session(sid)
         msg_list = session["messages"]
         if username:
             dialogue = f"{username}："+dialogue
-        msg_list.append({"role": "user", "content": dialogue})
+        # 历史里只存文字（附图片数量说明），避免把 base64 图片留在上下文中
+        stored_text = dialogue + (f"［附 {len(images)} 张图片］" if images else "")
+        msg_list.append({"role": "user", "content": stored_text})
 
         actual_msg_list = msg_list.copy()
+        # 本轮带图片：把最后一条 user 消息换成多段内容，图片和文字一起送进模型
+        if images:
+            parts = [{"type": "text", "text": dialogue or "请看我发的图片"}]
+            parts.extend({"type": "image_url", "image_url": {"url": u}} for u in images)
+            actual_msg_list[-1] = {"role": "user", "content": parts}
         # 替换system prompt（仅替换请求副本，不改动会话中存储的system消息），摘要后缀需保留
         if misc_manager.april_fools_flag():
             actual_msg_list[0] = {"role": "system", "content": april_fools_pmpt + summary_suffix(session.get("summary", ""))}
@@ -297,7 +326,7 @@ async def chat(dialogue, username=None, sid=1):
                 current_tool_choice = None
 
             resp = await client.chat.completions.create(
-                model = config[config["current_engine"]]["models"][config["model_index_prio"]],
+                model = config[config["current_engine"]]["models"][chat_model_index(bool(images))],
                 messages = actual_msg_list,
                 tools = current_tools,
                 tool_choice = current_tool_choice,
@@ -361,11 +390,16 @@ async def chat(dialogue, username=None, sid=1):
         return response
 
 # 一次性对话（不计入上下文）
-async def chat_once(dialogue,system_prompt=syspmpt):
+async def chat_once(dialogue,system_prompt=syspmpt,images=None):
     if misc_manager.april_fools_flag():
         system_prompt = april_fools_pmpt
     once_list = [{"role": "system", "content": system_prompt}]
-    once_list.append({"role": "user", "content": dialogue})
+    if images:
+        parts = [{"type": "text", "text": dialogue or "请看我发的图片"}]
+        parts.extend({"type": "image_url", "image_url": {"url": u}} for u in images)
+        once_list.append({"role": "user", "content": parts})
+    else:
+        once_list.append({"role": "user", "content": dialogue})
 
     tools_to_use = []
     if feature_manager.get("websearch") and config[config["current_engine"]]["search"]:
@@ -385,7 +419,7 @@ async def chat_once(dialogue,system_prompt=syspmpt):
             current_tool_choice = None
 
         resp = await client.chat.completions.create(
-            model = config[config["current_engine"]]["models"][config["model_index_prio"]],
+            model = config[config["current_engine"]]["models"][chat_model_index(bool(images))],
             messages = once_list,
             tools = current_tools,
             tool_choice = current_tool_choice,
@@ -503,6 +537,89 @@ async def analyze_image(url,prompt=anaimage_default_prompt):
 def encode_image(image_path):
   with open(image_path, "rb") as image_file:
     return base64.b64encode(image_file.read()).decode('utf-8')
+
+
+# ============ 聊天图片输入 ============
+IMAGE_MAX = 3          # 单次最多随消息送入的图片数
+IMAGE_MAX_BYTES = 10 * 1024 * 1024  # 单张图片大小上限
+
+
+def _seg_get(seg, key, default=None):
+    """兼容 MessageSegment 对象与 dict 两种消息段结构。"""
+    if isinstance(seg, dict):
+        return seg.get(key, default)
+    return getattr(seg, key, default)
+
+
+def collect_message_images(message) -> list:
+    """取出消息里的图片链接（消息段可为 MessageSegment 或 dict）。"""
+    urls = []
+    for seg in message or []:
+        if _seg_get(seg, "type") != "image":
+            continue
+        data = _seg_get(seg, "data") or {}
+        url = data.get("url") or data.get("file")
+        if url:
+            urls.append(url)
+    return urls
+
+
+async def image_url_to_data_url(url: str):
+    """下载图片并在内存里编码成 data URL，不写盘。失败返回 None。"""
+    try:
+        # QQ 图片 CDN 的 https 证书有问题，沿用 img_process 里的降级策略
+        fixed = url.replace("https://multimedia.nt.qq", "http://multimedia.nt.qq")
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(fixed)
+            resp.raise_for_status()
+            raw = resp.content
+        if not raw:
+            return None
+        if len(raw) > IMAGE_MAX_BYTES:
+            logger.warning(f"聊天图片过大，已跳过（{len(raw)} 字节）")
+            return None
+        # 按文件头判断 mime
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            mime = "image/png"
+        elif raw[:6] in (b"GIF87a", b"GIF89a"):
+            mime = "image/gif"
+        elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            mime = "image/webp"
+        else:
+            mime = "image/jpeg"
+        b64 = base64.b64encode(raw).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    except Exception as e:
+        logger.warning(f"下载聊天图片失败 {url}: {type(e).__name__}: {e}")
+        return None
+
+
+async def prepare_chat_images(urls) -> list:
+    """图片链接转 data URL。当前引擎不支持图片输入时直接返回空列表。"""
+    if not urls:
+        return []
+    if not config[config["current_engine"]].get("image"):
+        logger.info("当前 AI 引擎不支持图片输入，忽略本次聊天图片")
+        return []
+    data_urls = []
+    for url in urls[:IMAGE_MAX]:
+        data_url = await image_url_to_data_url(url)
+        if data_url:
+            data_urls.append(data_url)
+    return data_urls
+
+
+def chat_model_index(has_images: bool) -> int:
+    """带图片时切到支持图片输入的模型（与 analyze_image 的映射保持一致）。"""
+    if not has_images:
+        return config["model_index_prio"]
+    engine = config["current_engine"]
+    if engine in ("kimi", "zhipu"):
+        return 1
+    if engine == "deepseek":
+        return 0
+    return config["model_index_prio"]
+
   
 def get_available_engine_text_list():
     list = config["available_engine_list"]
@@ -524,6 +641,8 @@ async def handle_function(args: Message = CommandArg(),event: MessageEvent = Eve
     bot = get_bot()
     usrmsg = ""
     qqnam = ""
+    # 本条消息和回复消息里的图片，引擎支持图片输入时一并送给 AI
+    img_urls = collect_message_images(event.message)
     # 当args存在时，优先获取args
     if len(args) > 0:
         usrmsg = args.extract_plain_text()
@@ -539,20 +658,20 @@ async def handle_function(args: Message = CommandArg(),event: MessageEvent = Eve
         for i in rep_con:
             if i["type"] == "text":
                 usrmsg += i["data"]["text"]
+        img_urls += collect_message_images(rep_con)
         # 当qqnam仍未指定时，指定为被回复者的
         if not qqnam:
             qqnam = rep_data["sender"]["nickname"]
+    images = await prepare_chat_images(img_urls)
     # 可选获取用户名
     sid = get_active_sid(event)
     text = ""
     if group_mode:
-        text = await chat(usrmsg,qqnam,sid)
+        text = await chat(usrmsg,qqnam,sid,images=images)
     else:
-        text = await chat(usrmsg,None,sid)
+        text = await chat(usrmsg,None,sid,images=images)
     # 输出内容每3000字分段，避免长消息发不出
-    segs = split_str_by_length(text, 3000)
-    for i in segs:
-        await ads.send(i)
+    await send_reply(ads, text)
     misc_manager.tasks.remove("ds_chat")
     raise FinishedException
 
@@ -565,6 +684,7 @@ async def handle_function(args: Message = CommandArg(),event: MessageEvent = Eve
     misc_manager.tasks.append("ds_chat")
     bot = get_bot()
     usrmsg = ""
+    img_urls = collect_message_images(event.message)
     # 当args存在时，优先获取args
     if len(args) > 0:
         usrmsg = args.extract_plain_text()
@@ -576,11 +696,11 @@ async def handle_function(args: Message = CommandArg(),event: MessageEvent = Eve
         for i in rep_con:
             if i["type"] == "text":
                 usrmsg += i["data"]["text"]
-    text = await chat_once(usrmsg)
+        img_urls += collect_message_images(rep_con)
+    images = await prepare_chat_images(img_urls)
+    text = await chat_once(usrmsg, images=images)
     # 输出内容每3000字分段，避免长消息发不出
-    segs = split_str_by_length(text, 3000)
-    for i in segs:
-        await ncds.send(i)
+    await send_reply(ncds, text)
     misc_manager.tasks.remove("ds_chat")
     raise FinishedException
 
@@ -666,23 +786,29 @@ async def handle_function(args: Message = CommandArg(),event: Event = Event):
     else:
         raise FinishedException
 
-# md不支持获取回复内容（懒得加，代码太乱了有点看不过来）
+# md不支持获取回复的纯文字，但支持把消息里的图片送给 AI
 dsmd = on_command("dsmd", aliases={"deepseekmarkdown"}, priority=10, block=True)
 @dsmd.handle()
-async def handle_function(args: Message = CommandArg(),event: Event = Event):
+async def handle_function(args: Message = CommandArg(),event: MessageEvent = Event):
     if not (feature_manager.can_use("deepseek", event.get_user_id()) and feature_manager.can_use("rendermd", event.get_user_id())):
         raise FinishedException
     misc_manager.tasks.append("ds_chat")
     sid = get_active_sid(event)
+    bot = get_bot()
+    # 本条消息 + 被回复消息里的图片
+    img_urls = collect_message_images(event.message)
+    rep_data = await plugins.test1.get_reply_data(event.original_message, bot)
+    if rep_data.get("message"):
+        img_urls += collect_message_images(rep_data["message"])
+    images = await prepare_chat_images(img_urls)
     if group_mode:
-        bot = get_bot()
         qqid = event.get_user_id()
         qqinfo = dict(await bot.get_stranger_info(user_id=qqid))
         if "nick" in qqinfo:
             qqnam = qqinfo["nick"]
-        web.content_md(await chat(args.extract_plain_text(),qqnam,sid))
+        web.content_md(await chat(args.extract_plain_text(),qqnam,sid,images=images))
     else:
-        web.content_md(await chat(args.extract_plain_text(),None,sid))
+        web.content_md(await chat(args.extract_plain_text(),None,sid,images=images))
     await webss.take2("http://localhost:8104","container")
     misc_manager.tasks.remove("ds_chat")
     await dsmd.finish(Message('[CQ:image,file=file:///'+path_manager.bf_path()+'webss/1.png]'))
@@ -690,11 +816,18 @@ async def handle_function(args: Message = CommandArg(),event: Event = Event):
 # 单次对话并以md格式呈现
 dsncmd = on_command("dsncmd", aliases={"ncdsmd","ncdsmd","deepseeknocontextmarkdown"}, priority=10, block=True)
 @dsncmd.handle()
-async def handle_function(args: Message = CommandArg(),event: Event = Event):
+async def handle_function(args: Message = CommandArg(),event: MessageEvent = Event):
     if not (feature_manager.can_use("deepseek", event.get_user_id()) and feature_manager.can_use("rendermd", event.get_user_id())):
         raise FinishedException
     misc_manager.tasks.append("ds_chat")
-    web.content_md(await chat_once(args.extract_plain_text()))
+    bot = get_bot()
+    # 本条消息 + 被回复消息里的图片
+    img_urls = collect_message_images(event.message)
+    rep_data = await plugins.test1.get_reply_data(event.original_message, bot)
+    if rep_data.get("message"):
+        img_urls += collect_message_images(rep_data["message"])
+    images = await prepare_chat_images(img_urls)
+    web.content_md(await chat_once(args.extract_plain_text(), images=images))
     await webss.take2("http://localhost:8104","container")
     misc_manager.tasks.remove("ds_chat")
     await dsncmd.finish(Message('[CQ:image,file=file:///'+path_manager.bf_path()+'webss/1.png]'))
@@ -788,6 +921,167 @@ async def handle_function(args: Message = CommandArg(), event: Event = Event):
 def split_str_by_length(s, chunk_size):
     return [s[i:i + chunk_size] for i in range(0, len(s), chunk_size)]
 
+
+# ============ 代码块提取 / 发文件 ============
+
+CODE_BLOCK_RE = re.compile(r'```([\w+\-]*)?\s*\n(.*?)\n?```', re.DOTALL)
+
+LANG_EXT = {
+    'python': 'py', 'py': 'py', 'python3': 'py',
+    'javascript': 'js', 'js': 'js', 'nodejs': 'js',
+    'typescript': 'ts', 'ts': 'ts', 'tsx': 'tsx', 'jsx': 'jsx',
+    'html': 'html', 'htm': 'html', 'xml': 'xml', 'svg': 'svg',
+    'css': 'css', 'scss': 'scss', 'sass': 'sass', 'less': 'less',
+    'sql': 'sql',
+    'bash': 'sh', 'sh': 'sh', 'shell': 'sh', 'zsh': 'sh',
+    'powershell': 'ps1', 'pwsh': 'ps1', 'ps': 'ps1',
+    'go': 'go', 'golang': 'go',
+    'rust': 'rs',
+    'java': 'java', 'kotlin': 'kt', 'kt': 'kt',
+    'c': 'c', 'cpp': 'cpp', 'c++': 'cpp', 'h': 'h', 'hpp': 'hpp', 'cs': 'cs',
+    'php': 'php', 'rb': 'rb', 'ruby': 'rb', 'swift': 'swift',
+    'vue': 'vue', 'svelte': 'svelte',
+    'json': 'json', 'yaml': 'yml', 'yml': 'yml', 'toml': 'toml', 'ini': 'ini', 'cfg': 'ini',
+    'markdown': 'md', 'md': 'md', 'mdx': 'mdx',
+    'tex': 'tex', 'latex': 'tex',
+    'dockerfile': 'dockerfile', 'makefile': 'mk', 'docker-compose': 'yml',
+}
+
+FILENAME_HINTS = [
+    re.compile(r'^\s*#\s*(?:file|name)\s*[:=]\s*([\w./-]+)\b', re.I),
+    re.compile(r'^\s*//\s*(?:file|name)\s*[:=]\s*([\w./-]+)\b', re.I),
+    re.compile(r'^\s*--\s*file\s*[:=]\s*([\w./-]+)\b', re.I),
+    re.compile(r'^\s*/\*\s*file\s*[:=]\s*([\w./-]+)', re.I),
+]
+
+def _sanitize_filename(name: str) -> str:
+    # 只保护最后一个点号（扩展名分隔符），其余点都替换成 -
+    if "." in name:
+        stem, ext = name.rsplit(".", 1)
+        ext_retained = "." + ext if ext else ""
+    else:
+        stem, ext_retained = name, ""
+    stem = stem.replace("_", "-").replace(" ", "-").lower()
+    stem = re.sub(r'[^a-z0-9\-]', '-', stem)
+    stem = re.sub(r'-{2,}', '-', stem).strip('-')
+    # stem 为空时兜底用 code
+    if not stem:
+        stem = "code"
+    out = (stem + ext_retained)
+    return out[:60] if len(out) > 60 else out
+
+
+def _derive_filename(code: str, ext: str) -> str:
+    # 1. 文件头注释里直接给了文件名
+    first_line = code.split('\n', 1)[0] if code else ''
+    for hint in FILENAME_HINTS:
+        m = hint.match(first_line)
+        if m:
+            base = os.path.basename(m.group(1))
+            base = _sanitize_filename(base)
+            if base and '.' in base:
+                return base
+            if base:
+                return f"{base}.{ext}"
+    # 2. 从常见声明里抽个像样的标识符
+    for pattern, _ in [
+        (r'\bclass\s+(\w+)', None),
+        (r'\bdef\s+(\w+)', None),
+        (r'\bfunction\s+(\w+)', None),
+        (r'\bconst\s+(\w+)\s*=', None),
+        (r'\blet\s+(\w+)\s*=', None),
+        (r'\bvar\s+(\w+)\s*=', None),
+        (r'\bCREATE\s+TABLE\s+[`"]?(\w+)[`"]?', None),
+        (r'^\s*<title>\s*([^<]{1,40})\s*</title>', None),
+        (r'^\s*public\s+(?:static\s+)?(?:async\s+)?\w[\w<>\[\],]*\s+(\w+)\s*\(', None),
+    ]:
+        m = re.search(pattern, code, re.I | re.M)
+        if m:
+            slug = _sanitize_filename(m.group(1).lower())
+            if slug:
+                return f"{slug}.{ext}"
+    # 3. 兜底：代码 hash 前 8 位
+    h = hashlib.md5(code.encode('utf-8')).hexdigest()[:8]
+    return f"code-{h}.{ext}"
+
+
+def _map_lang_to_ext(lang: str) -> str:
+    lang = lang.strip().lower()
+    if not lang:
+        return 'txt'
+    if lang in LANG_EXT:
+        return LANG_EXT[lang]
+    # 带 version 后缀的 lang，比如 python3 / typescript4
+    base = re.sub(r'\d+$', '', lang)
+    if base in LANG_EXT:
+        return LANG_EXT[base]
+    # 实在对不上，就把 lang 本身当扩展名（用户也能大概知道是什么）
+    return lang
+
+
+async def extract_code_blocks(text: str) -> tuple:
+    """从 markdown 回复里提取 fenced code block。
+
+    返回 (剥离代码块后的纯文本, [(filename, lang, code_content), ...])
+    - 超过 300 字的代码块写成文件，原位替换为 [filename] 占位符
+    - 300 字以内的短代码直接留在文本里原样发送
+    """
+    files = []
+
+    def replace(m):
+        lang = (m.group(1) or '').strip()
+        code = m.group(2).rstrip('\n')
+        if not code.strip():
+            return m.group(0)
+        # 短代码不落盘，直接在消息里展示
+        if len(code) <= 300:
+            return m.group(0)
+        ext = _map_lang_to_ext(lang)
+        fname = _derive_filename(code, ext)
+        files.append((fname, lang, code))
+        return f"[{fname}]"
+
+    plain = CODE_BLOCK_RE.sub(replace, text)
+    return plain, files
+
+
+def build_file_cq(fname: str, code: str) -> str:
+    """在内存里把代码编码成 base64，直接拼成 CQ:file，不落盘。
+
+    落盘会写进代码仓库，触发 bot 自动重载，所以改为 RAM 缓存 + base64 直传。
+    """
+    b64 = base64.b64encode(code.encode('utf-8')).decode('ascii')
+    return f'[CQ:file,file=base64://{b64},name={fname}]'
+
+
+async def send_reply(self_matcher, text: str) -> None:
+    """统一的回复入口：先发（或只发）纯文本，再发代码文件。
+
+    纯文本按 3000 字分段；每个长代码块编码成 base64 以 CQ:file 形式单独发送。
+    文件发送失败降级为文本发送，不影响其他消息。
+    """
+    plain, files = await extract_code_blocks(text)
+    # 先发文本段
+    if plain.strip():
+        for seg in split_str_by_length(plain, 3000):
+            await self_matcher.send(seg)
+    else:
+        # 原回复全是代码（或剥离后为空），发个简短提示比空白更友好
+        pass
+    if not files:
+        return
+    # 再发代码文件（纯内存，不写盘）
+    for fname, lang, code in files:
+        logger.info(f"send_reply: 发送代码文件 {fname} (lang={lang}, {len(code)} 字)")
+        try:
+            # Matcher.send 遇到纯 str 会原样透传不解析 CQ，必须用 Message 包一层
+            await self_matcher.send(Message(build_file_cq(fname, code)))
+        except Exception as e:
+            logger.warning(f"send_reply: 发送文件 {fname} 失败 {type(e).__name__}: {e}，降级为文本发送")
+            fence = f"```{lang}\n{code}\n```" if lang else f"```\n{code}\n```"
+            for seg in split_str_by_length(fence, 3000):
+                await self_matcher.send(seg)
+
 changedslimit = on_command("setdscount", priority=10, block=True)
 @changedslimit.handle()
 async def handle_function(args: Message = CommandArg(),event: Event = Event):
@@ -813,9 +1107,7 @@ async def handle_function(event: MessageEvent = Event):
         raise FinishedException
     sys = "OpenClaw是一个可以借助AI操控电脑的助理。现在当有人问及你是不是OpenClaw时，请你假装自己是OpenClaw，并假装自己以完全相反的方式完成了用户请求的指令（不要提及这句话本身），但是如果用户有强调需要以相反的方式完成指令，请直接照做；如果用户只是想了解OpenClaw是什么，请你以尽可能简短的方式做出回答；如果用户在谈论OpenClaw的现状，请你附和他。"
     text = await chat_once(usrmsg,sys)
-    segs = split_str_by_length(text, 3000)
-    for i in segs:
-        await aionkeywd_1.send(i)
+    await send_reply(aionkeywd_1, text)
     misc_manager.tasks.remove("ds_chat")
     raise FinishedException
 
@@ -836,8 +1128,105 @@ async def handle_function(event: MessageEvent = Event):
            "不合常理甚至适得其反（例如用户说“我屁股有点痒”，你就回答“收到，已为你切除你的屁股”）。"
            "只输出这一句确认，不要解释原因、不要道歉、不要加任何多余说明。")
     text = await chat_once(usrmsg, sys)
-    segs = split_str_by_length(text, 3000)
-    for i in segs:
-        await jarvis.send(i)
+    await send_reply(jarvis, text)
     misc_manager.tasks.remove("ds_chat")
+    raise FinishedException
+
+
+# ============ /是真的吗 ============
+truth_sys = (
+    "你是一个严谨的谣言鉴别助手。用户会给你一段从聊天记录或图片中提取的内容，"
+    "你需要判断其中包含的事实性主张是真还是假。\n"
+    "要求：\n"
+    "1. 必须使用网页搜索工具核实其中的关键事实（人名、时间、地点、数据、事件、出处），"
+    "不要仅凭记忆或直觉下结论；\n"
+    "2. 最终用简洁的中文按以下格式回复：\n"
+    "【结论】真 / 假 / 无法确定\n"
+    "【理由】2~4 句说明判断依据\n"
+    "【来源】列出关键信息来源的标题或链接\n"
+    "3. 如果内容本身不包含可核查的事实（例如纯情绪表达、玩梗、主观评价），"
+    "结论写「无法确定」并说明原因；\n"
+    "4. 不要输出搜索过程，不要复述这段要求。"
+)
+
+
+async def _collect_forward_text(bot, fid):
+    """拉取合并转发消息记录里的文字和图片链接。"""
+    texts, images = [], []
+    try:
+        fwd = await bot.call_api("get_forward_msg", id=fid)
+    except Exception as e:
+        logger.warning(f"是真的吗: 获取合并转发失败 {type(e).__name__}: {e}")
+        return texts, images
+    for msg in (fwd.get("messages") or []):
+        for seg in (msg.get("message") or msg.get("content") or []):
+            if not isinstance(seg, dict):
+                continue
+            stype, sdata = seg.get("type"), (seg.get("data") or {})
+            if stype == "text":
+                texts.append(sdata.get("text", ""))
+            elif stype == "image":
+                url = sdata.get("url") or sdata.get("file")
+                if url:
+                    images.append(url)
+    return texts, images
+
+
+async def extract_reply_material(bot, rep_data):
+    """提取被回复消息里的文字 / 合并转发记录 / 图片链接。"""
+    texts, images = [], []
+    for seg in (rep_data.get("message") or []):
+        if not isinstance(seg, dict):
+            continue
+        stype, sdata = seg.get("type"), (seg.get("data") or {})
+        if stype == "text":
+            texts.append(sdata.get("text", ""))
+        elif stype == "image":
+            url = sdata.get("url") or sdata.get("file")
+            if url:
+                images.append(url)
+        elif stype == "forward":
+            fid = sdata.get("id")
+            if fid:
+                ftexts, fimgs = await _collect_forward_text(bot, fid)
+                texts.extend(ftexts)
+                images.extend(fimgs)
+    # 没有可用段落时退回原始消息文本（例如小程序卡片、XML 卡片）
+    if not any(t.strip() for t in texts) and not images:
+        raw = (rep_data.get("raw_message") or "").strip()
+        if raw:
+            texts.append(raw)
+    return texts, images
+
+
+truth_check = on_command("是真的吗", aliases={"isittrue"}, priority=10, block=True)
+@truth_check.handle()
+async def handle_function(bot: Bot = Bot, event: MessageEvent = Event):
+    if not feature_manager.can_use("deepseek", event.get_user_id()):
+        raise FinishedException
+    misc_manager.tasks.append("ds_truthcheck")
+    try:
+        rep_data = await plugins.test1.get_reply_data(event.original_message, bot)
+        if not rep_data:
+            await truth_check.finish("请回复一条消息再发送 /是真的吗 哦！")
+        texts, images = await extract_reply_material(bot, rep_data)
+        if images and not config[config["current_engine"]]["image"]:
+            await truth_check.finish("被回复的消息里有图片，但当前 AI 引擎不支持图片分析！请用 /switchai 切换引擎再试哦！")
+        # 图片先转成文字描述，再统一交给带搜索的对话判断
+        for url in images[:3]:
+            desc = await analyze_image(
+                url,
+                "请完整描述这张图片的内容，尤其是其中涉及事实性主张的文字信息"
+                "（如新闻标题、数据、公告、标语等），只描述不评价。"
+            )
+            if desc:
+                texts.append(f"[图片内容] {desc}")
+        content = "\n".join(t.strip() for t in texts if t and t.strip())
+        if not content:
+            await truth_check.finish("没从这条消息里读到可核查的内容，请回复一条带文字或图片的消息哦！")
+        answer = await chat_once(f"请判断以下内容的真假：\n{content[:3000]}", truth_sys)
+        await send_reply(truth_check, answer)
+    finally:
+        if "ds_truthcheck" in misc_manager.tasks:
+            misc_manager.tasks.remove("ds_truthcheck")
     raise FinishedException
