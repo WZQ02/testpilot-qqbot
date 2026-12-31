@@ -269,6 +269,15 @@
             "desc": "广播消息至bot所在所有群聊",
             "enable": true,
             "perm": 1
+        },
+        "anitrace": {
+            "desc": "二次元人物识别",
+            "enable": true,
+            "perm": 2
+        },
+        "anitrace_charintro": {
+            "desc": "二次元人物识别 - 人物介绍",
+            "enable": true
         }
     }
 }

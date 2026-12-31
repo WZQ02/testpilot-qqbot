@@ -6,7 +6,7 @@ body {
 }
 #container {
     background-color: #eee;
-    background-image: linear-gradient(0deg,#fff9 14%,#ffd5cf99 24%,#ffd5cf99 46%,#ffc5d599 56%,#eaabff99 67%,#72bcfe99 85%,#65f2df99 95%);
+    background-image: radial-gradient(circle at center, #ffb7cd 0, #ffb7cd 40%, #ff4799 100%);
     width: 736px;
     padding: 16px;
     background-size: 100% 100%;

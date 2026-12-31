@@ -55,6 +55,19 @@ async def handle_function(event: Event = Event):
     rd = str(math.ceil(random.random()*20))
     await karen.finish(Message('[CQ:image,file=file:///'+path_manager.bf_path()+'images/karen/'+rd+'.jpg,sub_type=1,summary=&#91;可怜&#93;]'))
 
+nanahira = on_command("随机nanahira", aliases={"随机ななひら","nanahira","ななひら"}, priority=10, block=True)
+@nanahira.handle()
+async def handle_function(event: Event = Event):
+    if not feature_manager.can_use("rand_pic", event.get_user_id()):
+        raise FinishedException
+    rd = math.ceil(random.random()*14)
+    sfx = ""
+    if rd <= 3:
+        sfx = ".gif"
+    else:
+        sfx = ".jpg"
+    await nanahira.finish(Message('[CQ:image,file=file:///'+path_manager.bf_path()+'images/nnhr/'+str(rd)+sfx+',sub_type=1,summary=&#91;ななひら&#93;]'))
+
 wxhn = on_keyword(["我喜欢你","我爱你","亲亲","贴贴"], rule=to_me(), priority=10, block=True)
 @wxhn.handle()
 async def handle_function(event: Event):

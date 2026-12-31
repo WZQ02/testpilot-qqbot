@@ -5,7 +5,7 @@ from nonebot.params import CommandArg
 from nonebot.adapters.onebot.v11 import Message, Event, Bot, MessageEvent, GroupMessageEvent
 from nonebot.exception import FinishedException
 import asyncio
-import re, os, hashlib, logging
+import re, os, uuid, hashlib, logging
 import json # Keep json for now, some functions might still use it directly, will refactor later if needed.
 import math
 
@@ -476,41 +476,122 @@ async def chat_once(dialogue,system_prompt=syspmpt,images=None):
             response = f"[已进行 {search_count} 次搜索]\n"+response
     return response
 
-dsb50_sysquo = "《舞萌DX》是一款街机音乐游戏，用户将会提供一份json格式的游玩数据，包含该玩家所有游戏记录中的50个最佳记录，其中包括35个旧有曲目的记录（数据charts中sd项），以及15个新版本，即《舞萌DX 2025》歌曲的记录（数据charts中dx项），**你需要根据这份数据做出一份详细的评价**（不超过1400字）。另外，总体评级（ra）是所有曲目单曲ra的总和，最高为16500左右，数值越高越难提升，15000以上可认为是高级玩家；单曲等级（level）最高为15；chart中的“sd”及“dx”（只表示旧曲目和新曲目）和单曲数据中的“sd”及“dx”（表示标准谱面和DX谱面）不是一个意思；additional_rating可以被随便设置，请忽略掉；单曲数据中的“fs”一项代表双人游玩同步评价，也可以忽略。"
+dsb50_sysquo = """你是一位资深、幽默、懂梗的《舞萌DX》高玩群友。请根据我提供的【玩家 B50 预处理摘要】，用**口语化、接地气、像群里唠嗑一样**的语气，给这位玩家写一份 B50 锐评与推分建议（1000~1400字以内，适当使用 emoji，拒绝“综上所述”“值得注意的是”等书面 AI 腔）。
 
-async def ds_b50(json):
-    b50msglist = [{"role": "system", "content": dsb50_sysquo},{"role": "user", "content": str(json)}]
-    resp = await client.chat.completions.create(
-        # 不使用深度思考模型以节省时间（反正这功能也没多大卵用）
-        model = config[config["current_engine"]]["models"][config["model_index_prio"]],
-        messages = b50msglist,
-        stream = False
-    )
-    remsg = resp.choices[0].message
+**规则说明：**
+- 顶层 `charts.sd` 为旧曲，`charts.dx` 为新曲（舞萌DX 2026、2027）；单曲内的 `type`（sd/dx）才是指标准/DX谱面，切勿混淆。忽略 `additional_rating` 和 `fs` 字段。
+- **精准联网搜索**：仅针对摘要中标记的【核心代表曲】和【待推分曲目】进行联网搜索，了解它们的配置倾向（如大回旋、纵连、交互、延迟滑条、Touch、底力体力、节奏/视觉欺诈等）及具体难点。不要搜索未列出的曲目。
+
+**输出结构：**
+1. **整体锐评与震惊反应**：点评整体段位及新旧曲分布。若存在【异常/越级曲目】（如平均 12-13 级却混入 14 以上曲目，或打高了严重诈称曲），务必表现出明显的**震惊/绷不住**的语气。
+2. **玩家成分分析**：结合搜到的【核心代表曲】配置倾向，总结玩家擅长的谱面类型、舒适区与可能的短板。
+3. **实操推分建议**：针对达成率不到 100% 的【待推分曲目】，结合搜到的配置难点，给出 2~3 条具体的手法、拆解或练习方向建议。"""
+
+B50_MAX_SEARCH_CALLS = 5
+
+async def ds_b50(summary):
+    b50msglist = [{"role": "system", "content": dsb50_sysquo}, {"role": "user", "content": str(summary)}]
+    tools_to_use = []
+    if feature_manager.get("websearch") and config[config["current_engine"]]["search"]:
+        tools_to_use.append(web_search_tool_schema)
+    else:
+        logger.info("[aib50] 当前已禁用搜索工具，将直接生成锐评。")
+
+    search_calls = 0
+    remsg = None
+    max_loops = B50_MAX_SEARCH_CALLS + 1
+
+    for i in range(max_loops):
+        allow_tools = bool(tools_to_use) and search_calls < B50_MAX_SEARCH_CALLS and i < max_loops - 1
+        create_kwargs = {
+            # 不使用深度思考模型以节省时间
+            "model": config[config["current_engine"]]["models"][config["model_index_prio"]],
+            "messages": b50msglist,
+            "stream": False,
+        }
+        if allow_tools:
+            create_kwargs["tools"] = tools_to_use
+            create_kwargs["tool_choice"] = "auto"
+
+        resp = await client.chat.completions.create(**create_kwargs)
+        choice = resp.choices[0]
+        remsg = choice.message
+
+        if remsg.tool_calls and allow_tools:
+            tool_outputs = []
+            for tool_call in remsg.tool_calls:
+                function_name = tool_call.function.name
+                if function_name == "perform_web_search":
+                    if search_calls >= B50_MAX_SEARCH_CALLS:
+                        tool_outputs.append({
+                            "tool_call_id": tool_call.id,
+                            "role": "tool",
+                            "name": function_name,
+                            "content": f"[已达到本次评价联网搜索次数上限（{B50_MAX_SEARCH_CALLS}次），请停止搜索并直接基于已有信息完成评价]",
+                        })
+                        continue
+                    try:
+                        function_args = json.loads(tool_call.function.arguments)
+                    except json.JSONDecodeError:
+                        function_args = {}
+                    query = function_args.get("query")
+                    if query:
+                        search_calls += 1
+                        logger.info(f"[aib50] 联网搜索 ({search_calls}/{B50_MAX_SEARCH_CALLS}): {query}")
+                        tool_output = await perform_web_search(query)
+                        tool_outputs.append({
+                            "tool_call_id": tool_call.id,
+                            "role": "tool",
+                            "name": function_name,
+                            "content": tool_output,
+                        })
+                    else:
+                        logger.error(f"[aib50] Web search tool call missing query: {function_args}")
+                        tool_outputs.append({
+                            "tool_call_id": tool_call.id,
+                            "role": "tool",
+                            "name": function_name,
+                            "content": "[联网搜索失败：缺少查询参数]",
+                        })
+                else:
+                    logger.warning(f"[aib50] 未知工具调用：{function_name}")
+                    tool_outputs.append({
+                        "tool_call_id": tool_call.id,
+                        "role": "tool",
+                        "name": function_name,
+                        "content": f"[未知工具：{function_name}]",
+                    })
+            b50msglist.append(remsg)
+            b50msglist.extend(tool_outputs)
+            if search_calls >= B50_MAX_SEARCH_CALLS:
+                b50msglist.append({
+                    "role": "user",
+                    "content": f"已达到本次联网搜索次数上限（{B50_MAX_SEARCH_CALLS}次），请停止调用任何工具，直接基于上方 B50 摘要和已有搜索结果输出完整锐评与推分建议。",
+                })
+        else:
+            break
+
     # 在控制台输出深度思考内容（当深度思考内容存在时）
-    if hasattr(remsg, 'reasoning_content'):
+    if remsg is not None and hasattr(remsg, 'reasoning_content') and remsg.reasoning_content:
         logger.info(f"深度思考: {remsg.reasoning_content}")
-    return remsg.content
+    content = (remsg.content or "").strip() if remsg is not None else ""
+    if not content:
+        finish_reason = getattr(resp.choices[0], "finish_reason", None) if remsg is not None else None
+        has_tool_calls = bool(getattr(remsg, "tool_calls", None)) if remsg is not None else False
+        logger.error(
+            f"[aib50] 模型返回空内容（search_calls={search_calls}, finish_reason={finish_reason}, has_tool_calls={has_tool_calls}）"
+        )
+        content = "生成 B50 评价失败：模型未返回有效文本（可能仍在尝试调用工具或输出被截断），请查看后台日志或稍后重试。"
+    logger.info(f"[aib50] 评价完成，共进行 {search_calls} 次联网搜索")
+    return content
 
 anaimage_default_prompt = "图片里面有什么？"
 
-async def analyze_image(url,prompt=anaimage_default_prompt):
-    path = "images/analyze/1.jpg"
-    img_process.download_img(url, path)
-    # 编码图片
+async def analyze_image_file(path, prompt=anaimage_default_prompt):
+    """分析本地图片文件，供需要复用图片结果的调用方使用。"""
     b64 = encode_image(path)
-    model_index = config["model_index_prio"]
-    # 当使用kimi时，自动切换到kimi-2.5（2.0不支持图片分析）
-    if config["current_engine"] == "kimi":
-        model_index = 1
-    # 当使用glm时，自动切换到glm-4.6v（glm-5不支持图片分析）
-    if config["current_engine"] == "zhipu":
-        model_index = 1
-    # 当使用deepseek时，自动切换到flash（v4 pro不支持图片分析）
-    if config["current_engine"] == "deepseek":
-        model_index = 0
     resp = await client.chat.completions.create(
-        model = config[config["current_engine"]]["models"][model_index],
+        model = config[config["current_engine"]]["models"][chat_model_index(True)],
         messages = [
             {
                 "role": "user",
@@ -528,11 +609,17 @@ async def analyze_image(url,prompt=anaimage_default_prompt):
                 ],
             }
         ],
-        stream = False
+        stream = False,
+        timeout = 60,
     )
     logger.debug(f"图片分析结论: {resp}")
     remsg = resp.choices[0].message
     return remsg.content
+
+async def analyze_image(url,prompt=anaimage_default_prompt):
+    path = "images/analyze/1.jpg"
+    img_process.download_img(url, path)
+    return await analyze_image_file(path, prompt)
 
 def encode_image(image_path):
   with open(image_path, "rb") as image_file:
@@ -673,6 +760,7 @@ async def handle_function(args: Message = CommandArg(),event: MessageEvent = Eve
     # 输出内容每3000字分段，避免长消息发不出
     await send_reply(ads, text)
     misc_manager.tasks.remove("ds_chat")
+    await send_web_preview(ads, text)
     raise FinishedException
 
 # 无上下文单次对话
@@ -702,6 +790,7 @@ async def handle_function(args: Message = CommandArg(),event: MessageEvent = Eve
     # 输出内容每3000字分段，避免长消息发不出
     await send_reply(ncds, text)
     misc_manager.tasks.remove("ds_chat")
+    await send_web_preview(ncds, text)
     raise FinishedException
 
 dscount = on_command("dscount", aliases={"AI对话轮数","deepseek对话轮数","对话轮数"}, priority=10, block=True)
@@ -806,12 +895,16 @@ async def handle_function(args: Message = CommandArg(),event: MessageEvent = Eve
         qqinfo = dict(await bot.get_stranger_info(user_id=qqid))
         if "nick" in qqinfo:
             qqnam = qqinfo["nick"]
-        web.content_md(await chat(args.extract_plain_text(),qqnam,sid,images=images))
+        text = await chat(args.extract_plain_text(),qqnam,sid,images=images)
     else:
-        web.content_md(await chat(args.extract_plain_text(),None,sid,images=images))
+        text = await chat(args.extract_plain_text(),None,sid,images=images)
+    web.content_md(text)
     await webss.take2("http://localhost:8104","container")
+    # 先把 md 文本截图发出去，再截网页预览，分两步
+    await dsmd.send(Message('[CQ:image,file=file:///'+path_manager.bf_path()+'webss/1.png]'))
     misc_manager.tasks.remove("ds_chat")
-    await dsmd.finish(Message('[CQ:image,file=file:///'+path_manager.bf_path()+'webss/1.png]'))
+    await send_web_preview(dsmd, text)
+    raise FinishedException
 
 # 单次对话并以md格式呈现
 dsncmd = on_command("dsncmd", aliases={"ncdsmd","ncdsmd","deepseeknocontextmarkdown"}, priority=10, block=True)
@@ -827,10 +920,14 @@ async def handle_function(args: Message = CommandArg(),event: MessageEvent = Eve
     if rep_data.get("message"):
         img_urls += collect_message_images(rep_data["message"])
     images = await prepare_chat_images(img_urls)
-    web.content_md(await chat_once(args.extract_plain_text(), images=images))
+    text = await chat_once(args.extract_plain_text(), images=images)
+    web.content_md(text)
     await webss.take2("http://localhost:8104","container")
+    # 先把 md 文本截图发出去，再截网页预览，分两步
+    await dsncmd.send(Message('[CQ:image,file=file:///'+path_manager.bf_path()+'webss/1.png]'))
     misc_manager.tasks.remove("ds_chat")
-    await dsncmd.finish(Message('[CQ:image,file=file:///'+path_manager.bf_path()+'webss/1.png]'))
+    await send_web_preview(dsncmd, text)
+    raise FinishedException
 
 switchengine = on_command("switchai", aliases={"更换AI引擎","切换AI"}, priority=10, block=True)
 @switchengine.handle()
@@ -880,6 +977,223 @@ async def handle_function(args: Message = CommandArg(),bot: Bot = Bot, event: Me
     else:
         misc_manager.tasks.remove("ds_anaimg")
         await anaimg.finish("请提供要分析的图片！")
+
+circle_prompt = """你是一个图像标注助手。请在图片中分别找到以下关键词对应的文字或物体，并给出每个目标的外接矩形框：
+{keywords}
+坐标定义：图片左上角为 (0,0)，右下角为 (1,1)；x、y 是矩形左上角，w、h 是矩形宽高，全部在 0 到 1 之间。
+只输出一行 JSON，不要输出其他文字：
+{"results": [{"keyword": "关键词1", "found": true, "x": 0.123, "y": 0.456, "w": 0.100, "h": 0.080, "desc": "目标简述"}, {"keyword": "关键词2", "found": false}]}
+找不到的关键词也要保留在 results 中并标记 found=false。"""
+
+def _load_json_obj(text):
+    """从模型输出中提取 JSON 对象或数组，失败返回 None。"""
+    if not text:
+        return None
+    content = text.strip()
+    if "```" in content:
+        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.S)
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        pass
+    starts = [i for i in (content.find("{"), content.find("[")) if i >= 0]
+    if not starts:
+        return None
+    start = min(starts)
+    end = max(content.rfind("}"), content.rfind("]"))
+    if end <= start:
+        return None
+    try:
+        return json.loads(content[start:end + 1])
+    except json.JSONDecodeError:
+        return None
+
+def _extract_box(obj):
+    """从单个结果对象中解析 (x, y, w, h)，失败返回 None。"""
+    if not isinstance(obj, dict):
+        return None
+    if str(obj.get("found", "true")).lower() in ("false", "0", "no"):
+        return None
+
+    def number(*keys):
+        for key in keys:
+            value = obj.get(key)
+            if isinstance(value, str):
+                try:
+                    value = float(value)
+                except ValueError:
+                    continue
+            if isinstance(value, (int, float)) and math.isfinite(float(value)):
+                return float(value)
+        return None
+
+    x, y = number("x", "left"), number("y", "top")
+    w, h = number("w", "width"), number("h", "height")
+    if None in (x, y, w, h):
+        bbox = obj.get("bbox") or obj.get("box")
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            try:
+                x, y, x2, y2 = [float(v) for v in bbox]
+                w, h = x2 - x, y2 - y
+            except (TypeError, ValueError):
+                return None
+        else:
+            x1, y1 = number("x1", "left"), number("y1", "top")
+            x2, y2 = number("x2", "right"), number("y2", "bottom")
+            if None in (x1, y1, x2, y2):
+                return None
+            x, y, w, h = x1, y1, x2 - x1, y2 - y1
+    if w <= 0 or h <= 0:
+        return None
+    return x, y, w, h
+
+def parse_circle_box(text):
+    """从模型输出中解析单个归一化坐标（兼容旧格式）。"""
+    data = _load_json_obj(text)
+    if isinstance(data, dict) and isinstance(data.get("results"), list):
+        for item in data["results"]:
+            box = _extract_box(item)
+            if box:
+                return box
+        return None
+    if isinstance(data, list):
+        for item in data:
+            box = _extract_box(item)
+            if box:
+                return box
+        return None
+    return _extract_box(data)
+
+def parse_circle_boxes(text, keywords):
+    """解析多关键词结果，返回 [(keyword, (x, y, w, h)), ...]。"""
+    data = _load_json_obj(text)
+    if data is None:
+        return []
+    if isinstance(data, dict):
+        items = data.get("results")
+        if items is None:
+            items = [data]
+    elif isinstance(data, list):
+        items = data
+    else:
+        return []
+    if not isinstance(items, list):
+        return []
+
+    remaining = list(keywords)
+    found = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_kw = (item.get("keyword") or item.get("text") or item.get("word")
+                  or item.get("name") or item.get("target") or "")
+        raw_kw = str(raw_kw).strip()
+        box = _extract_box(item)
+        if box is None:
+            # 明确未找到的关键词也从候选中移除，避免后续结果误配
+            for cand in list(remaining):
+                if raw_kw and (cand == raw_kw or cand in raw_kw or raw_kw in cand):
+                    remaining.remove(cand)
+                    break
+            continue
+        matched = None
+        if raw_kw:
+            for cand in remaining:
+                if cand == raw_kw:
+                    matched = cand
+                    break
+            if matched is None:
+                for cand in remaining:
+                    if cand in raw_kw or raw_kw in cand:
+                        matched = cand
+                        break
+        if matched is None and remaining and not raw_kw:
+            matched = remaining[0]
+        if matched is None:
+            continue
+        found[matched] = box
+        remaining.remove(matched)
+    return [(kw, found[kw]) for kw in keywords if kw in found]
+
+circle = on_command("红圈", aliases={"circle", "画圈", "圈"}, priority=10, block=True)
+@circle.handle()
+async def handle_function(args: Message = CommandArg(), bot: Bot = Bot, event: MessageEvent = Event):
+    if not feature_manager.can_use("deepseek", event.get_user_id()):
+        raise FinishedException
+    if not config[config["current_engine"]].get("image"):
+        await circle.finish("当前 AI 引擎不支持图片分析！请用 /switchai 切换引擎再试哦！")
+
+    keywords = list(dict.fromkeys(args.extract_plain_text().split()))[:10]
+    if not keywords:
+        await circle.finish("用法：[回复图片] /红圈 [关键词]\n多个关键词用空格分开，最多 10 个。")
+
+    # 优先使用本条消息附带的图片，其次使用被回复消息里的图片
+    image_url = None
+    for seg in args:
+        if _seg_get(seg, "type") == "image":
+            data = _seg_get(seg, "data") or {}
+            image_url = data.get("url") or data.get("file")
+            break
+    if not image_url:
+        rep_con = await plugins.test1.get_reply_content(event.original_message, bot)
+        if rep_con:
+            for seg in rep_con:
+                if _seg_get(seg, "type") == "image":
+                    data = _seg_get(seg, "data") or {}
+                    image_url = data.get("url") or data.get("file")
+                    break
+    if not image_url:
+        await circle.finish("请提供图片！")
+
+    misc_manager.tasks.append("ds_circle")
+    os.makedirs("images/circle/temp", exist_ok=True)
+    src = f"images/circle/temp/{uuid.uuid4().hex}.jpg"
+    dst = None
+    try:
+        downloaded = await asyncio.to_thread(img_process.download_img, image_url, src)
+        if downloaded != 0:
+            await circle.finish("图片下载失败！")
+        keyword_lines = "\n".join(f"{i + 1}. {kw}" for i, kw in enumerate(keywords))
+        try:
+            ai_text = await analyze_image_file(src, circle_prompt.replace("{keywords}", keyword_lines))
+            found = parse_circle_boxes(ai_text, keywords)
+        except Exception as e:
+            # AI 请求失败时按“一个都没找到”处理，随机画 N 个圈
+            logger.warning(f"/红圈 AI 定位失败：{type(e).__name__}: {e}")
+            found = []
+
+        boxes = [box for _, box in found]
+        random_count = len(keywords) if not boxes else 0
+        dst, used_random = await asyncio.to_thread(
+            img_process.draw_red_circle_arrows, src, boxes, random_count
+        )
+        found_keywords = [kw for kw, _ in found]
+        missing_keywords = [kw for kw in keywords if kw not in found_keywords]
+        if found_keywords:
+            caption = f"已圈出：{'、'.join(found_keywords)}"
+            if missing_keywords:
+                caption += f"；未找到：{'、'.join(missing_keywords)}"
+        else:
+            caption = f"未找到任何关键词，随机画了 {used_random} 个圈"
+        logger.info(caption)
+        await circle.finish(Message(f"[CQ:image,file=file:///{path_manager.bf_path()}{dst}]"))
+    except FinishedException:
+        raise
+    except Exception as e:
+        logger.error(f"/红圈 处理失败：{type(e).__name__}: {e}")
+        await circle.finish("画圈失败！")
+    finally:
+        if "ds_circle" in misc_manager.tasks:
+            try:
+                misc_manager.tasks.remove("ds_circle")
+            except ValueError:
+                pass
+        for path in (src, dst):
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 checkengine = on_command("checkai", aliases={"查看AI引擎","当前AI引擎"}, priority=10, block=True)
 @checkengine.handle()
@@ -1199,7 +1513,7 @@ async def extract_reply_material(bot, rep_data):
     return texts, images
 
 
-truth_check = on_command("是真的吗", aliases={"isittrue"}, priority=10, block=True)
+truth_check = on_command("是真的吗", aliases={"isittrue","isthattrue","szdm","isthistrue","grok"}, priority=10, block=True)
 @truth_check.handle()
 async def handle_function(bot: Bot = Bot, event: MessageEvent = Event):
     if not feature_manager.can_use("deepseek", event.get_user_id()):
@@ -1230,3 +1544,64 @@ async def handle_function(bot: Bot = Bot, event: MessageEvent = Event):
         if "ds_truthcheck" in misc_manager.tasks:
             misc_manager.tasks.remove("ds_truthcheck")
     raise FinishedException
+
+
+# ============ 网页预览截图 ============
+HTML_BLOCK_RE = re.compile(r"```[ \t]*(?:html|htm)[ \t]*\n([\s\S]*?)```", re.IGNORECASE)
+CSS_BLOCK_RE = re.compile(r"```[ \t]*css[ \t]*\n([\s\S]*?)```", re.IGNORECASE)
+HTML_PREVIEW_MAX_BYTES = 200 * 1024   # HTML 超过 200KB 不截图，避免浏览器卡死
+_preview_lock = asyncio.Lock()       # 串行渲染，避免并发起多个浏览器实例
+
+
+def extract_html_block(text: str):
+    """从回复中取出可渲染的网页代码；没有则返回 None。
+
+    取最长的 html 代码块；若 HTML 内没有样式，则把独立的 css 代码块注入进去。
+    """
+    blocks = HTML_BLOCK_RE.findall(text or "")
+    if not blocks:
+        return None
+    html = max(blocks, key=len).strip()
+    if not html:
+        return None
+    low = html.lower()
+    if not any(tag in low for tag in ("<!doctype", "<html", "<body", "<div", "<head")):
+        return None
+    if len(html.encode("utf-8")) > HTML_PREVIEW_MAX_BYTES:
+        logger.info("网页预览：HTML 过大，跳过截图")
+        return None
+    if "<style" not in low:
+        css_blocks = CSS_BLOCK_RE.findall(text or "")
+        if css_blocks:
+            css = max(css_blocks, key=len).strip()
+            inject = f"<style>{css}</style>"
+            if "</head>" in low:
+                idx = low.index("</head>")
+                html = html[:idx] + inject + html[idx:]
+            elif "<body" in low:
+                idx = low.index("<body")
+                html = html[:idx] + inject + html[idx:]
+            else:
+                html = inject + html
+    return html
+
+
+async def send_web_preview(matcher, text: str) -> None:
+    """AI 回复里生成了网页时，渲染一张截图附在对话最后。失败只记日志。"""
+    html = extract_html_block(text)
+    if not html:
+        return
+    name = "ds_preview_" + hashlib.md5(html.encode("utf-8")).hexdigest()[:12]
+    try:
+        async with _preview_lock:
+            code = await webss.take_html(html, filename=name)
+    except Exception as e:
+        logger.warning(f"网页预览渲染异常 {type(e).__name__}: {e}")
+        return
+    if code != 0:
+        logger.warning("网页预览截图失败，跳过")
+        return
+    try:
+        await matcher.send(Message(f'[CQ:image,file=file:///{path_manager.bf_path()}webss/{name}.png]'))
+    except Exception as e:
+        logger.warning(f"网页预览发送失败 {type(e).__name__}: {e}")

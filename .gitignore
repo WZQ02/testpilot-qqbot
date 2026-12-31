@@ -9,6 +9,7 @@ images/upscale/*
 images/qemu/*
 images/analyze/*
 images/saucenao/*
+images/anime_trace/*
 images/convert/*
 json/chat_history/*
 json/summary_quota.json
@@ -16,6 +17,7 @@ json/web_agent_auth.json
 webss/1.png
 webss/browse_result.png
 webss/wordcloud_*.png
+webss/aib50_*.png
 
 video/temp/*
 music/temp/*

@@ -12,7 +12,7 @@ PERM_ALL = 2
 LEVEL_TEXT = {0: "禁用", 1: "仅管理员可用", 2: "全员可用"}
 
 # 不参与三级权限管理的功能（硬编码超管专属 或 依附主功能的子开关），仅能用 enable/disable 二元控制
-NO_PERM_FEATURES = {"cmd", "websearch", "pixiv-r18", "fake_headpic", "fakeclaw"}
+NO_PERM_FEATURES = {"cmd", "websearch", "pixiv-r18", "fake_headpic", "fakeclaw", "anitrace_charintro"}
 
 # 迁移到三级权限时，这些功能的默认级别为“仅管理员”（与历史代码中的硬编码门控保持一致）
 DEFAULT_ADMIN_FEATURES = {"echocq", "webss", "web_agent"}
@@ -20,19 +20,29 @@ DEFAULT_ADMIN_FEATURES = {"echocq", "webss", "web_agent"}
 # 内置功能种子：存量数据中缺失时自动补注册（幂等），默认仅管理员可用
 FEATURE_SEED = {
     "broadcast": {"desc": "广播消息至bot所在所有群聊", "perm": PERM_ADMIN},
+    "anitrace": {"desc": "二次元人物识别", "perm": PERM_ALL},
+    "anitrace_charintro": {"desc": "二次元人物识别 - 人物介绍", "enable": True},
 }
 
 def _ensure_seed():
     """补注册内置但 fea_list 中尚不存在的功能。"""
     changed = False
     for name, seed in FEATURE_SEED.items():
-        if name not in fea_list:
+        if name in fea_list:
+            continue
+        if "perm" in seed:
             fea_list[name] = {
                 "desc": seed["desc"],
                 "enable": seed["perm"] > PERM_DISABLED,
                 "perm": seed["perm"],
             }
-            changed = True
+        else:
+            # 子开关不参与三级权限，仅保留 enable 字段
+            fea_list[name] = {
+                "desc": seed["desc"],
+                "enable": seed.get("enable", False),
+            }
+        changed = True
     if changed:
         feature_config.update(fea_list)
 

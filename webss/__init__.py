@@ -54,3 +54,41 @@ async def take2(url,dom_id,sleep=.5,filename="1"):
     except Exception as e:
         logger.error(f"截取 {url} 的网页元素 #{dom_id} 失败: {e}")
         return 1
+
+
+async def take_html(html, filename="preview", xres=1280, yres=800, max_height=2560,
+                    java_script_enabled=False):
+    """直接把 HTML 字符串渲染成截图，不写临时文件。
+
+    默认禁用 JS：AI 生成的页面脚本一律不执行。整页截图但高度限制在 max_height 以内。
+    成功返回 0，失败返回 1。
+    """
+    try:
+        async with async_playwright() as p:
+            browser = await getattr(p, current_engine).launch()
+            page = await browser.new_page(
+                viewport={"width": xres, "height": yres},
+                java_script_enabled=java_script_enabled,
+            )
+            await page.set_content(html, wait_until="load", timeout=15000)
+            await page.wait_for_timeout(300)
+            # 用 Playwright 自身 API 取页面高度（不依赖页面 JS）
+            height = yres
+            try:
+                box = await page.locator("body").bounding_box()
+                if box and box.get("height"):
+                    height = int(box["height"]) + 40
+            except Exception:
+                pass
+            height = max(yres, min(height, max_height))
+            await page.screenshot(
+                path=f"webss/{filename}.png",
+                full_page=True,
+                clip={"x": 0, "y": 0, "width": xres, "height": height},
+            )
+            await browser.close()
+            logger.info(f"已将 HTML 渲染为 webss/{filename}.png（{xres}x{height}，JS {'启用' if java_script_enabled else '禁用'}）")
+            return 0
+    except Exception as e:
+        logger.error(f"渲染 HTML 截图失败 {type(e).__name__}: {e}")
+        return 1

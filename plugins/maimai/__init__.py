@@ -8,6 +8,10 @@ import privilege_manager
 import path_manager
 import json
 import math
+import os
+import logging
+import asyncio
+import uuid
 import web, webss
 import aiohttp
 import achievement_manager
@@ -22,8 +26,270 @@ import plotly.graph_objects as go
 from typing import Union, Dict
 from config_manager import ConfigManager
 
+logger = logging.getLogger(__name__)
+
 tokens_config = ConfigManager("json/tokens.json")
 dfdev_tk = tokens_config.get("divinfish_dev_token")
+
+CHART_STATS_CACHE_PATH = "json/maimai_chart_stats.json"
+CHART_STATS_CACHE_TTL = 7 * 24 * 3600  # 7 天
+CHART_STATS_URL = "https://www.diving-fish.com/api/maimaidxprober/chart_stats"
+
+async def get_chart_stats() -> dict:
+    """获取水鱼全曲目拟合定数统计数据，优先读取 7 天有效期的本地缓存。"""
+    cache_exists = os.path.exists(CHART_STATS_CACHE_PATH)
+    if cache_exists:
+        try:
+            age = time.time() - os.path.getmtime(CHART_STATS_CACHE_PATH)
+            if age < CHART_STATS_CACHE_TTL:
+                with open(CHART_STATS_CACHE_PATH, "r", encoding="utf-8") as f:
+                    cached = json.load(f)
+                charts = cached.get("charts", cached) if isinstance(cached, dict) else {}
+                if isinstance(charts, dict):
+                    return charts
+        except Exception as e:
+            logger.warning(f"读取 chart_stats 缓存失败，将尝试重新拉取: {e}")
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(CHART_STATS_URL) as resp:
+                if resp.status == 200:
+                    payload = await resp.json()
+                    charts = payload.get("charts", {}) if isinstance(payload, dict) else {}
+                    if isinstance(charts, dict) and charts:
+                        os.makedirs(os.path.dirname(CHART_STATS_CACHE_PATH), exist_ok=True)
+                        with open(CHART_STATS_CACHE_PATH, "w", encoding="utf-8") as f:
+                            json.dump(payload, f, ensure_ascii=False)
+                        logger.info(f"已更新水鱼拟合定数缓存: {CHART_STATS_CACHE_PATH}（共 {len(charts)} 首曲目）")
+                        return charts
+                logger.warning(f"拉取水鱼 chart_stats 返回异常状态: {resp.status}")
+    except Exception as e:
+        logger.warning(f"拉取水鱼 chart_stats 失败: {e}")
+
+    if cache_exists:
+        try:
+            with open(CHART_STATS_CACHE_PATH, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            charts = cached.get("charts", cached) if isinstance(cached, dict) else {}
+            if isinstance(charts, dict):
+                logger.info("已回退使用过期的 chart_stats 本地缓存")
+                return charts
+        except Exception as e:
+            logger.warning(f"回退读取 chart_stats 缓存失败: {e}")
+
+    return {}
+
+def _lookup_fit_diff(chart_stats: dict, song_id, level_index):
+    """从 chart_stats 中匹配指定曲目难度的拟合定数 fit_diff。"""
+    if not chart_stats:
+        return None
+    entries = chart_stats.get(str(song_id))
+    if not isinstance(entries, list):
+        return None
+    try:
+        idx = int(level_index)
+    except (TypeError, ValueError):
+        return None
+    if idx < 0 or idx >= len(entries):
+        return None
+    entry = entries[idx]
+    if isinstance(entry, dict) and entry.get("fit_diff") is not None:
+        try:
+            return float(entry["fit_diff"])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+def _format_b50_song(item: dict) -> str:
+    """格式化单首筛选曲目为精简摘要行（忽略 fs 与 additional_rating）。"""
+    title = item.get("title", "未知曲目")
+    level_label = item.get("level_label", "")
+    chart_type = str(item.get("type", "")).upper()
+    bucket = item["_bucket"]
+    ds = item["_ds"]
+    fit_diff = item["_fit_diff"]
+    flag = item["_flag"]
+    ach = item["_ach"]
+    ra = item.get("ra", 0)
+    fc = item.get("fc") or ""
+
+    diff_text = f"原定数 {ds:.1f}"
+    if fit_diff is not None:
+        diff_text += f" / 拟合 {fit_diff:.2f}"
+    if flag:
+        diff_text += f" {flag}"
+
+    fc_text = f" | FC: {fc}" if fc else ""
+    return (
+        f"- 《{title}》[{level_label} | {chart_type}谱面 | {bucket}] "
+        f"{diff_text} | 达成率 {ach:.4f}% | 单曲RA {ra}{fc_text}"
+    )
+
+def build_b50_summary(data: dict, chart_stats: dict = None) -> str:
+    """将水鱼 B50 原始 JSON 预处理为供 AI 阅读的精简文本摘要。"""
+    charts = data.get("charts", {}) if isinstance(data, dict) else {}
+    sd_raw = charts.get("sd", []) or []
+    dx_raw = charts.get("dx", []) or []
+
+    def enrich(records, bucket_name):
+        enriched = []
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            item = dict(r)
+            ds = float(item.get("ds", 0.0))
+            ach = float(item.get("achievements", 0.0))
+            fit_diff = _lookup_fit_diff(chart_stats, item.get("song_id"), item.get("level_index"))
+            diff = (fit_diff - ds) if fit_diff is not None else None
+            flag = ""
+            if diff is not None:
+                if diff > 0.3:
+                    flag = "[疑似诈称/偏难]"
+                elif diff < -0.3:
+                    flag = "[疑似逆诈称/偏易]"
+            item["_bucket"] = bucket_name
+            item["_ds"] = ds
+            item["_ach"] = ach
+            item["_fit_diff"] = fit_diff
+            item["_diff"] = diff
+            item["_flag"] = flag
+            item["_key"] = (str(item.get("song_id")), item.get("level_index"), str(item.get("type", "")).upper())
+            enriched.append(item)
+        return enriched
+
+    sd_list = enrich(sd_raw, "旧曲/charts.sd")
+    dx_list = enrich(dx_raw, "新曲/charts.dx")
+    all_list = sd_list + dx_list
+
+    if not all_list:
+        return f"玩家：{data.get('nickname', '未知')} | 暂无可用的 B50 游玩记录。"
+
+    sd_avg_ra = sum(x.get("ra", 0) for x in sd_list) / len(sd_list) if sd_list else 0.0
+    dx_avg_ra = sum(x.get("ra", 0) for x in dx_list) / len(dx_list) if dx_list else 0.0
+    sd_total_ra = sum(x.get("ra", 0) for x in sd_list)
+    dx_total_ra = sum(x.get("ra", 0) for x in dx_list)
+    total_ra = data.get("rating", sd_total_ra + dx_total_ra)
+
+    ds_values = [x["_ds"] for x in all_list]
+    avg_ds = sum(ds_values) / len(ds_values)
+    min_ds, max_ds = min(ds_values), max(ds_values)
+    avg_ach = sum(x["_ach"] for x in all_list) / len(all_list)
+
+    used_keys = set()
+
+    # 1. 异常/越级曲目（Top 2）：高于平均定数 0.8 以上，或拟合定数明显高于原定数 (> 0.3)
+    anomaly_candidates = [
+        x for x in all_list
+        if (x["_ds"] >= avg_ds + 0.8) or (x["_diff"] is not None and x["_diff"] > 0.3)
+    ]
+    anomaly_candidates.sort(
+        key=lambda x: (
+            max(0.0, x["_ds"] - avg_ds) + max(0.0, x["_diff"] or 0.0),
+            x.get("ra", 0),
+            x["_ach"],
+        ),
+        reverse=True,
+    )
+    anomaly_songs = []
+    for x in anomaly_candidates:
+        if x["_key"] not in used_keys:
+            anomaly_songs.append(x)
+            used_keys.add(x["_key"])
+        if len(anomaly_songs) >= 2:
+            break
+
+    # 2. 核心代表曲（共 3 首：单曲 RA 最高 2 首 + 高定数高达成率 1 首，若去重后不足则尽量补足 3 首）
+    core_songs = []
+    by_ra = sorted(all_list, key=lambda x: (x.get("ra", 0), x["_ds"], x["_ach"]), reverse=True)
+    for x in by_ra:
+        if x["_key"] not in used_keys:
+            core_songs.append(x)
+            used_keys.add(x["_key"])
+        if len(core_songs) >= 2:
+            break
+
+    high_acc_candidates = [
+        x for x in all_list
+        if x["_key"] not in used_keys and x["_ds"] >= avg_ds
+    ]
+    if not high_acc_candidates:
+        high_acc_candidates = [x for x in all_list if x["_key"] not in used_keys]
+    high_acc_candidates.sort(
+        key=lambda x: (1 if x["_ach"] >= 100.5 else 0, x["_ds"], x["_ach"], x.get("ra", 0)),
+        reverse=True,
+    )
+    for x in high_acc_candidates:
+        if len(core_songs) >= 3:
+            break
+        core_songs.append(x)
+        used_keys.add(x["_key"])
+
+    # 3. 待推分曲目（2~3 首）：达成率 < 100%（不足则放宽至 < 100.5%），定数中等偏上或相对偏易（逆诈称）
+    def push_sort_key(x):
+        reverse_bonus = 1.0 if (x["_diff"] is not None and x["_diff"] < -0.3) else 0.0
+        mid_high_bonus = 1.0 if x["_ds"] >= avg_ds - 0.1 else 0.0
+        # 优先逆诈称且定数中等偏上，其次看距离 SSS/SSS+ 的接近度
+        return (
+            reverse_bonus + mid_high_bonus,
+            -(x["_diff"] or 0.0),
+            x["_ach"],
+            x["_ds"],
+        )
+
+    push_songs = []
+    push_pool_100 = [x for x in all_list if x["_key"] not in used_keys and x["_ach"] < 100.0]
+    push_pool_100.sort(key=push_sort_key, reverse=True)
+    for x in push_pool_100:
+        push_songs.append(x)
+        used_keys.add(x["_key"])
+        if len(push_songs) >= 3:
+            break
+
+    if len(push_songs) < 2:
+        push_pool_1005 = [x for x in all_list if x["_key"] not in used_keys and x["_ach"] < 100.5]
+        push_pool_1005.sort(key=push_sort_key, reverse=True)
+        for x in push_pool_1005:
+            push_songs.append(x)
+            used_keys.add(x["_key"])
+            if len(push_songs) >= 3:
+                break
+
+    fit_status = "已匹配水鱼拟合定数（diff > 0.3 为偏难/诈称，diff < -0.3 为偏易/逆诈称）" if chart_stats else "暂未获取到拟合定数，仅展示原定数 ds"
+
+    lines = [
+        f"【玩家 B50 预处理摘要】",
+        f"昵称：{data.get('nickname', '未知')} | 总 Rating（ra）：{total_ra}",
+        f"全局统计：",
+        f"- 旧曲（charts.sd，共 {len(sd_list)} 首）：总分 {sd_total_ra}，均分 {sd_avg_ra:.1f}",
+        f"- 新曲（charts.dx，共 {len(dx_list)} 首）：总分 {dx_total_ra}，均分 {dx_avg_ra:.1f}",
+        f"- 整体平均定数：{avg_ds:.2f} | 定数范围：{min_ds:.1f} ~ {max_ds:.1f} | 平均达成率：{avg_ach:.4f}%",
+        f"- 拟合定数状态：{fit_status}",
+        "",
+        "【异常/越级曲目】（最多 2 首；定数 ≥ 平均定数+0.8 或疑似硬核诈称）：",
+    ]
+    if anomaly_songs:
+        lines.extend(_format_b50_song(x) for x in anomaly_songs)
+    else:
+        lines.append("- 无明显越级或严重诈称曲目")
+
+    lines.append("")
+    lines.append("【核心代表曲】（供联网搜索了解玩家舒适区与擅长配置）：")
+    if core_songs:
+        lines.extend(_format_b50_song(x) for x in core_songs)
+    else:
+        lines.append("- 暂无")
+
+    lines.append("")
+    lines.append("【待推分曲目】（供联网搜索了解难点并给出实操建议）：")
+    if push_songs:
+        lines.extend(_format_b50_song(x) for x in push_songs)
+    else:
+        lines.append("- 当前 B50 已全部达到 100.5%+，暂无低达成率待推分曲目")
+
+    lines.append("")
+    lines.append("搜索提示：仅针对上方【核心代表曲】和【待推分曲目】发起联网搜索（查询“曲名 + 舞萌DX 谱面/配置/难点/wiki”），单次最多触发 5 次搜索，切勿搜索未列出的曲目。")
+    return "\n".join(lines)
 
 async def getb50data(info):
     if ("qq" in info and info["qq"] == "3978644480") or ("username" in info and info["username"] == "testpilot"):
@@ -411,7 +677,7 @@ async def handle_function(args: Message = CommandArg(),event: Event = Event):
     result = await qddata_pre(args,event,"dxdv")
     await dxdv.finish(result)    
 
-b50_styles = ["testpilot","prism","circle","random"]
+b50_styles = ["testpilot","prism","circle","magical","random"]
 
 b50stysw = on_command("bstyle", aliases={"b50样式"}, priority=10, block=True)
 @b50stysw.handle()
@@ -525,20 +791,31 @@ async def handle_function(args: Message = CommandArg(),event: Event = Event):
     # 用户未给定参数或参数不正确（如果成功查询，则提前finish，不执行到这一步）。
     await boverlap.finish("参数错误。用法：/boverlap [要查询的QQ号/@群成员1] [要查询的QQ号/@群成员2]")
     
+_aib50_render_lock = asyncio.Lock()
+
 aib50 = on_command("aib50", aliases={"dsb50","ai锐评b50","AI锐评b50"}, priority=10, block=True)
 @aib50.handle()
 async def handle_function(args: Message = CommandArg(),event: Event = Event):
     if (not feature_manager.can_use("maimai", event.get_user_id())) or (not feature_manager.can_use("deepseek", event.get_user_id())):
         raise FinishedException
     misc_manager.tasks.append("maimai_dsb50")
-    result = await qddata_pre(args,event,"json")
-    if type(result) != dict:
-        misc_manager.tasks.remove("maimai_dsb50")
-        await aib50.finish("没有查询到玩家数据！")
-    web.content_md(await plugins.actual_deepseek.ds_b50(result))
-    await webss.take2("http://localhost:8104","container")
-    misc_manager.tasks.remove("maimai_dsb50")
-    await aib50.finish(Message('[CQ:image,file=file:///'+path_manager.bf_path()+'webss/1.png]'))
+    try:
+        result = await qddata_pre(args,event,"json")
+        if type(result) != dict:
+            await aib50.finish("没有查询到玩家数据！")
+        chart_stats = await get_chart_stats()
+        summary = build_b50_summary(result, chart_stats)
+        review_md = await plugins.actual_deepseek.ds_b50(summary)
+        filename = f"aib50_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+        async with _aib50_render_lock:
+            web.content_md(review_md)
+            code = await webss.take2("http://localhost:8104", "container", filename=filename)
+    finally:
+        if "maimai_dsb50" in misc_manager.tasks:
+            misc_manager.tasks.remove("maimai_dsb50")
+    if code != 0:
+        await aib50.finish("B50 锐评图片渲染失败，请稍后再试！")
+    await aib50.finish(Message(f'[CQ:image,file=file:///{path_manager.bf_path()}webss/{filename}.png]'))
 
 maisdt = on_command("maisdt", aliases={"舞萌散点图","舞萌成绩散点图","maimai散点图"}, priority=10, block=True)
 @maisdt.handle()
